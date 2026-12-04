@@ -36,4 +36,15 @@ config SPEAKER_AUDIO_UDP_TAP_PORT
 	depends on SPEAKER_AUDIO_UDP_TAP
 	default 5005
 
+config SPEAKER_CODEC_ES8389
+	bool "Everest Semiconductor ES8389 audio codec"
+	default y
+	depends on DT_HAS_EVEREST_ES8389_ENABLED
+	depends on AUDIO_CODEC
+	select I2C
+	help
+	  Driver for the playback path of the ES8389 codec of the
+	  ESP32-S31-Korvo-1. The codec makes its clocks from the I2S bit
+	  clock, which must be 32 times the sample rate.
+
 source "Kconfig.zephyr"

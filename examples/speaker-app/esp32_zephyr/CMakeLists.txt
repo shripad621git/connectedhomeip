@@ -40,3 +40,7 @@ target_sources(app PRIVATE
     main/Speaker.cpp
     main/main.cpp
 )
+
+if(CONFIG_SPEAKER_CODEC_ES8389)
+    target_sources(app PRIVATE main/Es8389.c)
+endif()
