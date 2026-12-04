@@ -1,0 +1,76 @@
+/*
+ * Copyright (c) 2026 Project CHIP Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ESP32-S31-Korvo-1 audio wiring, applied on top of the
+ * esp32s31_function_coreboard board:
+ *
+ *   -DEXTRA_DTC_OVERLAY_FILE=boards/esp32s31_korvo_1.overlay
+ *
+ * Pin numbers are from the Espressif board support package
+ * (esp-bsp, bsp/esp32_s31_korvo_1).
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/* The CoreBoard codec and amplifier pin do not exist on this board */
+/delete-node/ &audio_codec;
+/delete-node/ &{/soc/gpio@20583800/speaker-amp-en-hog};
+
+&i2c0_default {
+	group1 {
+		pinmux = <I2C0_SDA_GPIO0>,
+			 <I2C0_SCL_GPIO1>;
+	};
+};
+
+&i2c0 {
+	audio_codec: audio-codec@10 {
+		compatible = "everest,es8389";
+		reg = <0x10>;
+	};
+};
+
+/* The board has no MCLK connection; the codec uses the bit clock */
+&i2s0_default {
+	group1 {
+		pinmux = <I2S0_O_BCK_GPIO3>,
+			 <I2S0_O_WS_GPIO4>,
+			 <I2S0_O_SD_GPIO5>,
+			 <I2S0_I_SD_GPIO6>;
+	};
+};
+
+/* Enable of the two NS4150B speaker amplifiers on GPIO7 */
+&gpio0 {
+	speaker-amp-en-hog {
+		gpio-hog;
+		gpios = <7 GPIO_ACTIVE_HIGH>;
+		output-high;
+	};
+};
+
+/* CoreBoard peripherals whose pins have other functions on this board */
+&eth {
+	status = "disabled";
+};
+
+&mdio {
+	status = "disabled";
+};
+
+&twai0 {
+	status = "disabled";
+};

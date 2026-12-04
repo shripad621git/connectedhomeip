@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Project CHIP Authors
+# SPDX-License-Identifier: Apache-2.0
+
+title: Everest Semiconductor ES8389 Audio Codec
+
+description: |
+  Stereo ADC/DAC with an I2C control interface and an I2S audio interface.
+  The driver supports the playback path. The codec is the I2S target and
+  makes its clocks from the bit clock, so the MCLK pin is not used.
+
+compatible: "everest,es8389"
+
+include: i2c-device.yaml
