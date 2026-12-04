@@ -1,0 +1,93 @@
+diff --git a/drivers/i2s/Kconfig.esp32 b/drivers/i2s/Kconfig.esp32
+index 63f3a8528a6..577dc7fce7e 100644
+--- a/drivers/i2s/Kconfig.esp32
++++ b/drivers/i2s/Kconfig.esp32
+@@ -37,4 +37,14 @@ config I2S_ESP32_ALLOWED_EMPTY_TX_QUEUE_DEFERRAL_TIME_MS
+ 	help
+ 	  Allowed deferral time for processing an empty tx queue in milliseconds
+ 
++config I2S_ESP32_CLK_SRC_APLL
++	bool "Audio PLL as the I2S clock source"
++	depends on SOC_SERIES_ESP32S31
++	help
++	  Use the audio PLL (APLL) instead of the default clock source. The
++	  APLL is set to a multiple of the master clock, so the master clock
++	  divider is an integer. With the crystal as the source, sample rates
++	  such as 44.1 kHz need a fractional divider, and the bit clock then
++	  has jitter that a codec without an MCLK input turns into noise.
++
+ endif
+diff --git a/drivers/i2s/i2s_esp32.c b/drivers/i2s/i2s_esp32.c
+index 78c7a668680..aeb1904e269 100644
+--- a/drivers/i2s/i2s_esp32.c
++++ b/drivers/i2s/i2s_esp32.c
+@@ -18,6 +18,9 @@
+ #include <esp_clk_tree.h>
+ #include <esp_private/esp_clk_tree_common.h>
+ #include <hal/i2s_hal.h>
++#if defined(CONFIG_I2S_ESP32_CLK_SRC_APLL)
++#include <hal/clk_tree_ll.h>
++#endif
+ 
+ #if SOC_GDMA_SUPPORTED
+ #include <hal/gdma_channel.h>
+@@ -43,7 +46,9 @@ LOG_MODULE_REGISTER(i2s_esp32, CONFIG_I2S_LOG_LEVEL);
+  * PLL is a clock source from revision 3. Earlier revisions use the
+  * crystal.
+  */
+-#ifdef CONFIG_SOC_SERIES_ESP32P4
++#if defined(CONFIG_I2S_ESP32_CLK_SRC_APLL)
++#define I2S_ESP32_CLK_SRC I2S_CLK_SRC_APLL
++#elif defined(CONFIG_SOC_SERIES_ESP32P4)
+ #if CONFIG_SOC_ESP32P4_REV_MIN_FULL >= 300
+ #define I2S_ESP32_CLK_SRC I2S_CLK_SRC_PLL_160M
+ #else
+@@ -131,6 +136,36 @@ uint32_t i2s_esp32_get_source_clk_freq(i2s_clock_src_t clk_src)
+ 	return clk_freq;
+ }
+ 
++#if defined(CONFIG_I2S_ESP32_CLK_SRC_APLL)
++/* Sets the audio PLL to a multiple of the master clock, so that the master clock
++ * divider is an integer. Returns the PLL frequency, or 0 when no setting exists.
++ */
++static uint32_t i2s_esp32_set_apll_freq(uint32_t mclk)
++{
++	static bool apll_enabled;
++	uint32_t divider = MAX(CLK_LL_APLL_MIN_HZ / mclk + 1, 2);
++	uint32_t freq = 0;
++
++	if (mclk * divider > CLK_LL_APLL_MAX_HZ) {
++		return 0;
++	}
++
++	/* The PLL takes a new frequency when it is enabled */
++	if (apll_enabled) {
++		esp_clk_tree_enable_src(SOC_MOD_CLK_APLL, false);
++		apll_enabled = false;
++	}
++	if (esp_clk_tree_src_set_freq_hz(SOC_MOD_CLK_APLL, mclk * divider, &freq) ==
++	    ESP_ERR_INVALID_ARG) {
++		return 0;
++	}
++	esp_clk_tree_enable_src(SOC_MOD_CLK_APLL, true);
++	apll_enabled = true;
++
++	return freq;
++}
++#endif /* CONFIG_I2S_ESP32_CLK_SRC_APLL */
++
+ static esp_err_t i2s_esp32_calculate_clock(const struct i2s_config *i2s_cfg, uint8_t channel_length,
+ 					   i2s_hal_clock_info_t *i2s_hal_clock_info)
+ {
+@@ -161,7 +196,11 @@ static esp_err_t i2s_esp32_calculate_clock(const struct i2s_config *i2s_cfg, uin
+ 		i2s_hal_clock_info->bclk_div = i2s_hal_clock_info->mclk / i2s_hal_clock_info->bclk;
+ 	}
+ 
++#if defined(CONFIG_I2S_ESP32_CLK_SRC_APLL)
++	i2s_hal_clock_info->sclk = i2s_esp32_set_apll_freq(i2s_hal_clock_info->mclk);
++#else
+ 	i2s_hal_clock_info->sclk = i2s_esp32_get_source_clk_freq(I2S_ESP32_CLK_SRC);
++#endif
+ 	i2s_hal_clock_info->mclk_div = i2s_hal_clock_info->sclk / i2s_hal_clock_info->mclk;
+ 	if (i2s_hal_clock_info->mclk_div == 0) {
+ 		LOG_DBG("Sample rate is too large for the current clock source");
