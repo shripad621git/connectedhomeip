@@ -43,6 +43,7 @@
 #include <zephyr/audio/codec.h>
 #include <zephyr/bluetooth/sbc.h>
 #include <zephyr/drivers/i2s.h>
+#include <zephyr/sys/ring_buffer.h>
 #else
 #define A2DP_SINK_HAS_PLAYBACK 0
 #endif
@@ -236,12 +237,27 @@ static void ReportTap(void) {}
 #define PCM_CHANNELS 2
 #define PCM_BITS 16
 #define CODEC_MCLK_MULTIPLE 256
-/* Frames queued before the I2S output starts, to absorb radio jitter */
-#define PLAYBACK_PRIME_FRAMES (CONFIG_I2S_ESP32_TX_BLOCK_COUNT * 2 / 5)
 /* audio_codec volume is in dB; level 1 maps to this value */
 #define CODEC_MIN_VOLUME_DB (-48)
 
+/* Decoded audio waits in sPcmBuffer for the playback thread. Audio is taken from
+ * the buffer once it holds PCM_PRIME_FRAMES, at the start of a stream and after
+ * the buffer ran empty, to absorb radio jitter.
+ */
+#define PCM_BUFFER_FRAMES 60
+#define PCM_PRIME_FRAMES 24
+/* Blocks queued before the I2S output is started */
+#define OUTPUT_PRIME_BLOCKS (CONFIG_I2S_ESP32_TX_BLOCK_COUNT / 2)
+#define OUTPUT_WRITE_TIMEOUT_MS 100
+#define PLAYBACK_STOP_TIMEOUT_MS 500
+#define PLAYBACK_STACK_SIZE 3072
+#define PLAYBACK_PRIORITY K_PRIO_PREEMPT(1)
+
 K_MEM_SLAB_DEFINE_STATIC(sPcmSlab, PCM_FRAME_BYTES, CONFIG_I2S_ESP32_TX_BLOCK_COUNT + 2, 4);
+/* Written on the Bluetooth RX thread and read on the playback thread */
+RING_BUF_DECLARE(sPcmBuffer, PCM_BUFFER_FRAMES * PCM_FRAME_BYTES);
+static K_SEM_DEFINE(sPlaybackStart, 0, 1);
+static K_SEM_DEFINE(sPlaybackIdle, 0, 1);
 
 static const struct device *const sI2s = DEVICE_DT_GET(DT_ALIAS(i2s_codec_tx));
 static const struct device *const sCodec = DEVICE_DT_GET(DT_NODELABEL(audio_codec));
@@ -249,16 +265,24 @@ static const struct device *const sCodec = DEVICE_DT_GET(DT_NODELABEL(audio_code
 /* Written and read on the Bluetooth RX thread only */
 static struct sbc_decoder sDecoder;
 static int16_t sPcmFrame[PCM_FRAME_BYTES / sizeof(int16_t)];
-static uint32_t sQueuedFrames;
-static uint32_t sPlayedFrames;
-static uint32_t sDroppedFrames;
-static uint32_t sOutputRestarts;
-static int sLastWriteError;
 static uint32_t sSampleRate;
 static bool sOutputConfigured;
+
+/* Written and read on the playback thread only */
+static uint8_t sOutputBlock[PCM_FRAME_BYTES];
+
+/* sStreaming is set while a stream is started. sAccepting is set while the playback
+ * thread reads sPcmBuffer, so that the buffer is reset only when nothing writes it.
+ */
+static atomic_t sStreaming;
+static atomic_t sAccepting;
+static atomic_t sPlayedFrames;
+static atomic_t sDroppedFrames;
+static atomic_t sSilenceBlocks;
+static atomic_t sBufferUnderruns;
+static atomic_t sOutputRestarts;
+static atomic_t sLastWriteError;
 static bool sCodecConfigured;
-static bool sCodecAttempted;
-static bool sOutputRunning;
 
 static void ApplyCodecVolume(void)
 {
@@ -298,7 +322,6 @@ static void ConfigureCodec(void)
 	};
 	int err;
 
-	sCodecAttempted = true;
 	if (!device_is_ready(sCodec)) {
 		LOG_ERR("Audio codec not ready");
 		return;
@@ -325,12 +348,11 @@ static void ConfigurePlayback(uint32_t sampleRate)
 		.frame_clk_freq = sampleRate,
 		.mem_slab = &sPcmSlab,
 		.block_size = PCM_FRAME_BYTES,
-		.timeout = 0,
+		.timeout = OUTPUT_WRITE_TIMEOUT_MS,
 	};
 	int err;
 
 	sOutputConfigured = false;
-	sCodecConfigured = false;
 	sSampleRate = sampleRate;
 
 	if (!device_is_ready(sI2s)) {
@@ -349,30 +371,116 @@ static void ConfigurePlayback(uint32_t sampleRate)
 
 static void StartPlayback(void)
 {
-	if (!sOutputConfigured) {
+	if (!sOutputConfigured || !atomic_cas(&sStreaming, 0, 1)) {
 		return;
 	}
 
 	sbc_setup_decoder(&sDecoder);
-	sQueuedFrames = 0;
-	sOutputRunning = false;
-	sCodecAttempted = false;
 	OpenTap();
+	k_sem_reset(&sPlaybackIdle);
+	k_sem_give(&sPlaybackStart);
 }
 
 static void StopPlayback(void)
 {
-	if (!sOutputConfigured) {
+	if (!atomic_cas(&sStreaming, 1, 0)) {
 		return;
 	}
 
+	atomic_set(&sAccepting, 0);
+	if (k_sem_take(&sPlaybackIdle, K_MSEC(PLAYBACK_STOP_TIMEOUT_MS)) != 0) {
+		LOG_ERR("Playback thread did not stop");
+	}
+}
+
+static void StopCodec(void)
+{
 	if (sCodecConfigured) {
 		audio_codec_stop_output(sCodec);
+		sCodecConfigured = false;
 	}
-	(void)i2s_trigger(sI2s, I2S_DIR_TX, I2S_TRIGGER_DROP);
-	sOutputRunning = false;
-	sCodecConfigured = false;
 }
+
+/* The codec makes its clocks from the I2S bit clock, and the I2S controller stops
+ * the bit clock when its queue is empty. A block is therefore written whenever the
+ * controller has room: audio when sPcmBuffer has it, silence otherwise.
+ */
+static void RunPlayback(void)
+{
+	uint32_t queuedBlocks = 0;
+	bool outputRunning = false;
+	bool codecAttempted = false;
+	bool buffering = true;
+
+	ring_buf_reset(&sPcmBuffer);
+	atomic_set(&sAccepting, 1);
+
+	while (atomic_get(&sStreaming) != 0) {
+		const uint32_t buffered = ring_buf_size_get(&sPcmBuffer);
+		int err;
+
+		if (buffering && buffered >= PCM_PRIME_FRAMES * PCM_FRAME_BYTES) {
+			buffering = false;
+		} else if (!buffering && buffered < PCM_FRAME_BYTES) {
+			buffering = true;
+			atomic_inc(&sBufferUnderruns);
+		}
+
+		if (buffering) {
+			memset(sOutputBlock, 0, sizeof(sOutputBlock));
+			atomic_inc(&sSilenceBlocks);
+		} else {
+			(void)ring_buf_get(&sPcmBuffer, sOutputBlock, sizeof(sOutputBlock));
+			atomic_inc(&sPlayedFrames);
+		}
+
+		err = i2s_buf_write(sI2s, sOutputBlock, sizeof(sOutputBlock));
+		if (err == -EIO) {
+			/* The output stopped, and with it the clock of the codec */
+			(void)i2s_trigger(sI2s, I2S_DIR_TX, I2S_TRIGGER_PREPARE);
+			StopCodec();
+			outputRunning = false;
+			codecAttempted = false;
+			queuedBlocks = 0;
+			atomic_inc(&sOutputRestarts);
+			k_msleep(1);
+			continue;
+		}
+		if (err != 0) {
+			atomic_set(&sLastWriteError, err);
+			k_msleep(1);
+			continue;
+		}
+
+		queuedBlocks++;
+		if (!outputRunning && queuedBlocks >= OUTPUT_PRIME_BLOCKS) {
+			outputRunning = i2s_trigger(sI2s, I2S_DIR_TX, I2S_TRIGGER_START) == 0;
+		}
+		if (outputRunning && !codecAttempted) {
+			codecAttempted = true;
+			ConfigureCodec();
+		}
+	}
+
+	StopCodec();
+	(void)i2s_trigger(sI2s, I2S_DIR_TX, I2S_TRIGGER_DROP);
+}
+
+static void PlaybackThread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		(void)k_sem_take(&sPlaybackStart, K_FOREVER);
+		RunPlayback();
+		k_sem_give(&sPlaybackIdle);
+	}
+}
+
+K_THREAD_DEFINE(sPlaybackThread, PLAYBACK_STACK_SIZE, PlaybackThread, NULL, NULL, NULL,
+		PLAYBACK_PRIORITY, 0, 0);
 
 /* The codec is mono, so both channels carry the average of left and right */
 static void DownmixToMono(int16_t *samples, size_t sampleCount)
@@ -387,32 +495,12 @@ static void DownmixToMono(int16_t *samples, size_t sampleCount)
 
 static void QueuePcmFrame(uint32_t bytes)
 {
-	int err = i2s_buf_write(sI2s, sPcmFrame, bytes);
-
-	if (err == -EIO) {
-		/* The output ran dry and stopped. Clear the error and fill the queue again. */
-		(void)i2s_trigger(sI2s, I2S_DIR_TX, I2S_TRIGGER_PREPARE);
-		sOutputRunning = false;
-		sQueuedFrames = 0;
-		sOutputRestarts++;
-		err = i2s_buf_write(sI2s, sPcmFrame, bytes);
-	}
-	if (err != 0) {
-		sDroppedFrames++;
-		sLastWriteError = err;
+	if (atomic_get(&sAccepting) == 0 || ring_buf_space_get(&sPcmBuffer) < bytes) {
+		atomic_inc(&sDroppedFrames);
 		return;
 	}
 
-	sQueuedFrames++;
-	sPlayedFrames++;
-	if (!sOutputRunning && sQueuedFrames >= PLAYBACK_PRIME_FRAMES) {
-		sOutputRunning = i2s_trigger(sI2s, I2S_DIR_TX, I2S_TRIGGER_START) == 0;
-	}
-
-	/* The codec is set up once the I2S controller is running, so that it has MCLK */
-	if (sOutputRunning && !sCodecAttempted) {
-		ConfigureCodec();
-	}
+	(void)ring_buf_put(&sPcmBuffer, (const uint8_t *)sPcmFrame, bytes);
 }
 
 static void PlayMediaPacket(struct net_buf *buf)
@@ -433,7 +521,7 @@ static void PlayMediaPacket(struct net_buf *buf)
 		uint32_t outSize = sizeof(sPcmFrame);
 
 		if (sbc_decode(&sDecoder, &in, &inSize, sPcmFrame, &outSize) != 0) {
-			sDroppedFrames += frameCount - i;
+			atomic_add(&sDroppedFrames, frameCount - i);
 			return;
 		}
 		DownmixToMono(sPcmFrame, outSize / sizeof(int16_t));
@@ -442,18 +530,17 @@ static void PlayMediaPacket(struct net_buf *buf)
 	}
 }
 
-/* A frame is accepted only while the I2S output drains its queue, so frames played
- * without drops show that the output is clocking audio out at the sample rate.
+/* Dropped frames did not fit in sPcmBuffer. Silence blocks were written while the
+ * buffer was filling, at the start of a stream and after each underrun.
  */
 static void ReportPlayback(void)
 {
-	LOG_INF("A2DP playback: %u frames played, %u dropped (last error %d), %u output restarts, "
-		"codec %s",
-		sPlayedFrames, sDroppedFrames, sLastWriteError, sOutputRestarts,
+	LOG_INF("A2DP playback: %u frames played, %u dropped, %u silence blocks, %u underruns, "
+		"%u output restarts (last error %d), codec %s",
+		(uint32_t)atomic_clear(&sPlayedFrames), (uint32_t)atomic_clear(&sDroppedFrames),
+		(uint32_t)atomic_clear(&sSilenceBlocks), (uint32_t)atomic_clear(&sBufferUnderruns),
+		(uint32_t)atomic_clear(&sOutputRestarts), (int)atomic_get(&sLastWriteError),
 		sCodecConfigured ? "ok" : "failed");
-	sPlayedFrames = 0;
-	sDroppedFrames = 0;
-	sOutputRestarts = 0;
 }
 
 #else /* !A2DP_SINK_HAS_PLAYBACK */
