@@ -1,45 +1,50 @@
 # Matter Speaker on ESP32-S31 (Zephyr)
 
-This example is a Matter Speaker for the ESP32-S31-Function-CoreBoard under
-Zephyr. The board joins a Matter fabric over BLE and Wi-Fi, and then accepts
-audio from a phone or a computer over Bluetooth Classic (A2DP sink, SBC codec).
-The Matter On/Off and Level Control clusters of the Speaker endpoint set the
-volume.
+This example is a Matter Speaker for the ESP32-S31-Korvo-1 under Zephyr. The
+board joins a Matter fabric over BLE and Wi-Fi, and then plays audio from a
+phone or a computer over Bluetooth Classic (A2DP sink, SBC codec) on its
+speakers. The Matter On/Off and Level Control clusters of the Speaker endpoint
+mute the output and set the volume.
 
 The example builds its Matter data model in code. It has no ZAP file and no
 generated cluster code, and it does not use sources of another example.
 
 The ESP32-S31 support in Zephyr is not merged completely yet. This example
-builds against two open pull requests, so it is a preview and not a release.
+builds against two open pull requests and two patches, so it is a preview and
+not a release.
 
-## Status
+## Features
 
-Tested on an ESP32-S31-Function-CoreBoard on 2026-11-27.
+-   Matter commissioning over BLE and Wi-Fi
+-   Bluetooth Classic discovery, pairing and A2DP audio (SBC, 44.1 kHz)
+-   Playback through the ES8389 codec and the speaker amplifiers of the board
+-   Mute and volume control from Matter
+-   Factory reset with the BOOT button
 
-| Function                                                 | Status                                                           |
-| -------------------------------------------------------- | ---------------------------------------------------------------- |
-| Matter commissioning over BLE and Wi-Fi                  | Works                                                            |
-| Bluetooth Classic discovery, pairing and A2DP connection | Works                                                            |
-| SBC audio received and decoded on the board              | Works                                                            |
-| Decoded audio sent to a host over Wi-Fi and played there | Works, see [Known limitations](#known-limitations) for audio loss |
-| Sound from the on-board speaker output (I2S and ES8311)  | Not working, see [Known limitations](#known-limitations)         |
-| Matter On/Off and Level Control change the sink volume   | Volume value follows; not audible until the speaker output works |
-| Bluetooth pairing keys kept across a reboot              | Not implemented                                                  |
+## Hardware
+
+-   ESP32-S31-Korvo-1 with its speakers connected
+-   USB cable to the serial port of the board
+
+The Zephyr board is `esp32s31_function_coreboard`. The overlay
+`boards/esp32s31_korvo_1.overlay` changes the audio pins and the codec to those
+of the ESP32-S31-Korvo-1.
 
 ## Files
 
-| File                                                         | Purpose                                                               |
-| ------------------------------------------------------------ | --------------------------------------------------------------------- |
-| `prj.conf`                                                   | Matter, Wi-Fi, Bluetooth, audio and memory configuration              |
-| `audio-tap.conf`                                             | Optional: sends the decoded audio to a host over UDP                  |
-| `capture_song.py`                                            | Host script: receives the audio, saves a WAV file and plays it        |
-| `boards/esp32s31_function_coreboard_esp32s31_hpcore.overlay` | I2S output, ES8311 codec and speaker amplifier pin                    |
-| `main/AppTask.cpp`                                           | Starts the Matter stack and registers the two endpoints               |
-| `main/RootNode.cpp`                                          | Endpoint 0: the clusters of every Matter node, and the Wi-Fi clusters |
-| `main/Speaker.cpp`                                           | Endpoint 1: Speaker device type with On/Off and Level Control         |
-| `main/A2dpSink.c`                                            | A2DP sink, SBC decoding, I2S playback, codec volume, audio tap        |
-| `main/DeviceEndpoint.cpp`                                    | Common part of an endpoint: device types and the Descriptor cluster   |
-| `main/FactoryResetButton.cpp`                                | BOOT button held for 5 seconds resets the node to factory state       |
+| File                                              | Purpose                                                               |
+| ------------------------------------------------- | --------------------------------------------------------------------- |
+| `prj.conf`                                        | Matter, Wi-Fi, Bluetooth, audio and memory configuration              |
+| `boards/esp32s31_korvo_1.overlay`                 | I2C, I2S and amplifier pins and the ES8389 codec of the Korvo-1       |
+| `patches/zephyr-i2s-esp32-apll.patch`             | Zephyr: audio PLL as the clock source of the I2S driver               |
+| `patches/hal-espressif-esp32s31-apll-power.patch` | `hal_espressif`: power-up of the audio PLL on the ESP32-S31           |
+| `main/AppTask.cpp`                                | Starts the Matter stack and registers the two endpoints               |
+| `main/RootNode.cpp`                               | Endpoint 0: the clusters of every Matter node, and the Wi-Fi clusters |
+| `main/Speaker.cpp`                                | Endpoint 1: Speaker device type with On/Off and Level Control         |
+| `main/A2dpSink.c`                                 | A2DP sink, SBC decoding, I2S playback and codec volume                |
+| `main/Es8389.c`                                   | Playback driver for the ES8389 codec                                  |
+| `main/DeviceEndpoint.cpp`                         | Common part of an endpoint: device types and the Descriptor cluster   |
+| `main/FactoryResetButton.cpp`                     | BOOT button held for 5 seconds resets the node to factory state       |
 
 ## Versions
 
@@ -50,8 +55,8 @@ Tested on an ESP32-S31-Function-CoreBoard on 2026-11-27.
 | Toolchain       | Zephyr SDK 1.0.1 (`riscv64-zephyr-elf`)                              |                |
 | Flasher         | esptool 5.6.0                                                        |                |
 
-Both pull requests can change. If a build fails on a newer revision, check out
-the commits above.
+Both pull requests can change. If a patch does not apply or a build fails on a
+newer revision, check out the commits above.
 
 ## Setup
 
@@ -97,6 +102,20 @@ needs, run this before `west update`:
 west config manifest.project-filter -- "-.*,+hal_espressif,+mbedtls,+tf-psa-crypto,+mcuboot,+openthread,+hostap,+picolibc,+zcbor,+cmsis_6,+libsbc"
 ```
 
+Apply the two patches of this example:
+
+```shell
+git -C "$ZEPHYR_WORKSPACE/zephyr" apply \
+    "$CHIP/examples/speaker-app/esp32_zephyr/patches/zephyr-i2s-esp32-apll.patch"
+git -C "$ZEPHYR_WORKSPACE/modules/hal/espressif" apply \
+    "$CHIP/examples/speaker-app/esp32_zephyr/patches/hal-espressif-esp32s31-apll-power.patch"
+```
+
+The codec of the board has no master clock input and makes its clocks from the
+I2S bit clock. The patches let the I2S driver use the audio PLL, which gives a
+bit clock without jitter. Without them the build stops, because `prj.conf`
+selects the option that the first patch adds.
+
 ## Building
 
 In every new terminal, activate the Matter environment first and then the
@@ -110,21 +129,12 @@ source "$ZEPHYR_WORKSPACE/zephyr/zephyr-env.sh"
 export ZEPHYR_SDK_INSTALL_DIR=~/zephyr-sdk-1.0.1
 ```
 
-Speaker:
-
-```shell
-west build -p always -b esp32s31_function_coreboard/esp32s31/hpcore \
-    -d out/esp32-zephyr-speaker examples/speaker-app/esp32_zephyr
-```
-
-Speaker with the audio tap. Set the IPv4 address of the host that runs
-`capture_song.py` in `audio-tap.conf` first
-(`CONFIG_SPEAKER_AUDIO_UDP_TAP_HOST`):
+Build:
 
 ```shell
 west build -p always -b esp32s31_function_coreboard/esp32s31/hpcore \
     -d out/esp32-zephyr-speaker examples/speaker-app/esp32_zephyr \
-    -- -DEXTRA_CONF_FILE=audio-tap.conf
+    -- -DEXTRA_DTC_OVERLAY_FILE=boards/esp32s31_korvo_1.overlay
 ```
 
 ## Flashing and monitoring
@@ -139,7 +149,7 @@ cd out/esp32-zephyr-speaker && west espressif monitor -p $PORT
 Add `--erase` to the flash command when the board holds the data of another
 application or of an earlier commissioning.
 
-## Testing
+## Using the speaker
 
 ### 1. Commission
 
@@ -157,66 +167,37 @@ After commissioning, and on every later boot, the log shows:
 a2dp_sink: A2DP sink discoverable as "Matter Speaker"
 ```
 
-### 2. Connect an audio source
+### 2. Play audio
 
-Pair a phone or a computer with "Matter Speaker" and play audio. The log shows
-a report every 5 seconds:
+Pair a phone or a computer with "Matter Speaker" and play audio. The sound
+comes from the speakers of the board, and the log shows a report every 5
+seconds:
 
 ```
 a2dp_sink: A2DP connected
 a2dp_sink: A2DP stream configured: 44100 Hz, 2 channel(s)
 a2dp_sink: A2DP stream started
-a2dp_sink: A2DP audio: 250 packets, 145500 bytes in 5120 ms, volume 100
-a2dp_sink: A2DP playback: 967 frames played, 783 dropped (last error -12), 12 output restarts, codec failed
-a2dp_sink: Audio tap: 350 datagrams sent, 0 not sent, 0 frames not queued, 6 frames queued
+a2dp_sink: A2DP audio: 247 packets, 143754 bytes in 5006 ms, volume 200
+a2dp_sink: A2DP playback: 1729 frames played, 0 dropped, 0 silence blocks, 0 underruns, 0 output restarts (last error 0), codec ok
 ```
 
-About 250 packets in 5 seconds is the complete stream of a 44.1 kHz source.
-A lower number shows that Bluetooth did not receive all the audio. The
-`A2DP playback` line reports the on-board speaker output, which does not work
-yet. The `Audio tap` line is printed by the build with the audio tap.
+| Value            | Meaning                                                             |
+| ---------------- | ------------------------------------------------------------------- |
+| `packets`        | About 190 to 250 in 5 seconds, set by the source's packet size      |
+| `frames played`  | About 1730 in 5 seconds is continuous playback                      |
+| `dropped`        | Frames that arrived faster than the board could play them           |
+| `silence blocks` | Silence played while the board waited for audio                     |
+| `underruns`      | Times the board ran out of audio; each one is a short gap           |
+| `codec`          | `ok` when the codec accepted its configuration                      |
 
-The board does not store pairing keys. After a board reset, remove ("Forget")
-the device on the phone and pair again.
+The loudness depends on the media volume of the audio source and on the Matter
+level of the speaker. Set both when the sound is too quiet.
 
-### 3. Listen on the host
+### 3. Control from Matter
 
-This step needs the build with the audio tap. Run the script on the host whose
-address is in `audio-tap.conf`, then play a song on the phone:
-
-```shell
-cd examples/speaker-app/esp32_zephyr
-
-# Capture a song, then play it
-python3 capture_song.py my_song.wav
-
-# Capture only
-python3 capture_song.py my_song.wav --no-play
-```
-
-The capture starts with the first sound and stops after 8 seconds without audio
-(`--idle` changes that) or on Ctrl+C. The script prints how much audio was lost
-on the way:
-
-```
-Saved my_song.wav: 3 min 16.7 s, 0.0 s lost (0.00%)
-```
-
-The script counts only the audio that was lost between the board and the host.
-Audio that Bluetooth did not receive is not counted; the `A2DP audio` line of
-the log shows it.
-
-The file is mono. The tap is taken before the volume is applied. The script
-plays the file with `afplay`, which exists on macOS; on other systems use
-`--no-play` and open the file with any player.
-
-If nothing is received, check that the host still has the address that was
-built into the firmware, and that the host and the board are on the same
-network.
-
-### 4. Control from Matter
-
-The Speaker is endpoint 1.
+The Speaker is endpoint 1. On/Off mutes the output. Level Control sets the
+volume: level 254 is full volume and level 1 is 48 dB below it. The level
+after the first boot is 100.
 
 ```shell
 chip-tool onoff on 1 1
@@ -227,11 +208,10 @@ chip-tool onoff off 1 1
 Each command logs `Speaker: volume ...`, and the `volume` value of the
 `A2DP audio` line follows.
 
-### 5. Factory reset
+### 4. Factory reset
 
 Hold the BOOT button for 5 seconds and release it. The node forgets its fabric
-and Wi-Fi network and can be commissioned again. This function was not tested
-on hardware.
+and Wi-Fi network and can be commissioned again.
 
 ## Data model
 
@@ -246,34 +226,18 @@ add it in `Speaker::Register` and remove it in `Speaker::Unregister`.
 The example uses the test device attestation credentials and the test setup
 code of the SDK (`main/include/CHIPProjectConfig.h`). A product replaces them.
 
-## Memory layout
-
-The ESP32-S31 has 504 KB of internal SRAM, which Wi-Fi, BLE, Bluetooth Classic
-and Matter do not fit into together. `prj.conf` therefore uses the 16 MB PSRAM
-of the board for:
-
--   the network stack buffers and thread stacks,
--   the Wi-Fi driver heap,
--   the zero-initialized data of the Matter library.
-
-The data of the application stays in internal SRAM. The SBC decoder runs on the
-Bluetooth RX thread, and with its state in PSRAM that thread is too slow and
-the Bluetooth controller drops media packets.
-
 ## Known limitations
 
--   **No sound from the on-board speaker output.** The ES8311 codec does not
-    answer on I2C at boot (`es8311: Failed to read chip id1 (-5)`, later
-    `Audio codec not ready` and `codec failed` in the playback report), and
-    the I2S output accepts only about half of the decoded frames. The cause is
-    not found yet. Use the audio tap to verify the audio.
--   **Audio loss depends on the radio conditions.** Wi-Fi and Bluetooth share
-    one radio. In the test on 2026-11-27 Bluetooth received 65% to 90% of the
-    media packets, and 5% of the tap datagrams did not arrive at the host. An
-    earlier test of the same sink code on another network received the
-    complete stream and lost no tap datagram.
--   **Pairing keys are not stored.** The audio source has to pair again after
-    every board reset.
+-   **Short gaps in the audio are possible.** Wi-Fi and Bluetooth share one
+    radio. When the media packets arrive late, the board plays silence until
+    it has audio again. The `underruns` value of the log counts these gaps.
+-   **Pairing keys are not stored.** After a board reset, remove ("Forget")
+    the device on the audio source and pair again.
 -   **One audio source at a time**, with the SBC codec only.
+-   **Playback only.** The microphone path of the codec is not used.
+-   **ESP32-S31-Korvo-1 only.** Sound was verified on this board. The build
+    without the overlay targets the ES8311 codec of the
+    ESP32-S31-Function-CoreBoard and was not verified.
+-   **Factory reset was not verified on hardware.**
 -   **Not upstream.** The Zephyr and `hal_espressif` pull requests are open and
-    can change.
+    can change, and the two patches are not part of them.
